@@ -3,8 +3,15 @@ import { LAMPORTS_PER_SOL, runBot, type BuyInput, type SellInput } from './vendo
 const ENTRY_SIZE = LAMPORTS_PER_SOL / 20n;
 const MIN_RESERVE = 5n * LAMPORTS_PER_SOL;
 const LOOKBACK_SLOTS = 20;
+// Require several distinct reserve updates; repeated batches with stale marks are not price evidence.
+const MIN_LOOKBACK_OBSERVATIONS = 5;
 const MIN_MOMENTUM_BPS = 800n;
 const MAX_MOMENTUM_BPS = 2_500n;
+// For this six-hour replay, 54,000 slots is a six-hour estimate at 400 ms per slot.
+const EXPECTED_WINDOW_SLOTS = 54_000;
+const ROUND_TRIP_TARGET = 20;
+const LATE_WINDOW_MIN_MOMENTUM_BPS = 600n;
+const LATE_WINDOW_MAX_MOMENTUM_BPS = 2_800n;
 const TAKE_PROFIT_BPS = 2_500n;
 const STOP_LOSS_BPS = 1_200n;
 const MAX_HOLD_SLOTS = 600;
@@ -16,6 +23,9 @@ const histories = new Map<string, PricePoint[]>();
 const attempted = new Set<string>();
 const entrySlots = new Map<string, number>();
 const pendingSells = new Set<string>();
+const countedRoundTrips = new Set<string>();
+let firstObservedSlot: number | null = null;
+let completedRoundTrips = 0;
 
 function pendingBuyMints(state: Parameters<Parameters<typeof runBot>[0]['onBatch']>[0]): Set<string> {
   const result = new Set<string>();
@@ -26,6 +36,8 @@ function pendingBuyMints(state: Parameters<Parameters<typeof runBot>[0]['onBatch
 await runBot({
   onBatch(state, batch) {
     const orders: Array<BuyInput | SellInput> = [];
+    if (firstObservedSlot === null) firstObservedSlot = batch.slot;
+    const lateWindow = batch.slot - firstObservedSlot >= EXPECTED_WINDOW_SLOTS / 2;
     const txFee = state.txFeeLamports();
 
     // Save the final observed reserve price for each mint on this slot.
@@ -37,9 +49,11 @@ await runBot({
         points = [];
         histories.set(mint, points);
       }
-      const point = { slot: batch.slot, quote: curve.virtual_quote_reserves, tokens: curve.virtual_token_reserves };
+      // Use the reserve update's slot, not the current batch slot, so stale marks do not
+      // masquerade as distinct observations inside the momentum window.
+      const point = { slot: curve.reserves_slot, quote: curve.virtual_quote_reserves, tokens: curve.virtual_token_reserves };
       const last = points[points.length - 1];
-      if (last?.slot === batch.slot) points[points.length - 1] = point;
+      if (last?.slot === point.slot) points[points.length - 1] = point;
       else points.push(point);
       while (points.length > 0 && points[0].slot < batch.slot - LOOKBACK_SLOTS - 1) points.shift();
     }
@@ -73,7 +87,13 @@ await runBot({
 
     // Use trade fills to anchor holding age and clear pending sell markers.
     for (const fill of batch.fills) {
-      if (fill.side === 'sell') pendingSells.delete(fill.mint);
+      if (fill.side === 'sell') {
+        pendingSells.delete(fill.mint);
+        if (fill.status === 'filled' && entrySlots.has(fill.mint) && !countedRoundTrips.has(fill.mint)) {
+          countedRoundTrips.add(fill.mint);
+          completedRoundTrips++;
+        }
+      }
       if (fill.side === 'buy' && fill.status === 'filled') {
         entrySlots.set(fill.mint, fill.slot);
       }
@@ -91,7 +111,10 @@ await runBot({
       const curve = state.curves.get(mint);
       if (!curve || curve.complete || curve.real_quote_reserves < MIN_RESERVE) continue;
       const points = histories.get(mint);
-      if (!points || points.length < 2) continue;
+      if (!points || points.length < MIN_LOOKBACK_OBSERVATIONS) continue;
+      const lookbackStart = batch.slot - LOOKBACK_SLOTS;
+      const observationsInWindow = points.filter((point) => point.slot >= lookbackStart && point.slot <= batch.slot).length;
+      if (observationsInWindow < MIN_LOOKBACK_OBSERVATIONS) continue;
       const now = points[points.length - 1];
       let past: PricePoint | undefined;
       for (let i = points.length - 1; i >= 0; i--) {
@@ -101,8 +124,16 @@ await runBot({
       // Compare reserve ratios using integer cross multiplication.
       const riseNumerator = now.quote * past.tokens * 10_000n;
       const baseDenominator = past.quote * now.tokens;
-      if (riseNumerator < baseDenominator * (10_000n + MIN_MOMENTUM_BPS) ||
-          riseNumerator > baseDenominator * (10_000n + MAX_MOMENTUM_BPS)) continue;
+      // Relax only late in the replay while fewer than 20 filled round trips are complete.
+      // Reserve and 0.05 SOL sizing checks below remain unchanged.
+      const minMomentum = lateWindow && completedRoundTrips < ROUND_TRIP_TARGET
+        ? LATE_WINDOW_MIN_MOMENTUM_BPS
+        : MIN_MOMENTUM_BPS;
+      const maxMomentum = lateWindow && completedRoundTrips < ROUND_TRIP_TARGET
+        ? LATE_WINDOW_MAX_MOMENTUM_BPS
+        : MAX_MOMENTUM_BPS;
+      if (riseNumerator < baseDenominator * (10_000n + minMomentum) ||
+          riseNumerator > baseDenominator * (10_000n + maxMomentum)) continue;
       if (committed >= Math.min(5, state.hello.caps.max_open_positions)) continue;
       if (orders.length >= state.hello.caps.max_orders_per_batch) break;
       const cap = state.maxBuyLamports(mint);
